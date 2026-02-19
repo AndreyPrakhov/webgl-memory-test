@@ -14,6 +14,10 @@ const CHECKPOINT_INTERVAL_MS = 2500;
 const MAX_DURATION_MS = 15 * 60 * 1000;
 const MAX_ESTIMATED_MB = 2048;
 const MAX_ERRORS_IN_ROW = 3;
+const TEXTURE_PROBE_EVERY_STEPS = 16;
+const PAGE_SIZE_BYTES = 4096;
+const LCG_A = 1664525;
+const LCG_C = 1013904223;
 
 const CHUNK_WIDTH = 2048;
 const CHUNK_HEIGHT = 1280;
@@ -60,6 +64,9 @@ const state = {
   locTexture: null,
   renderId: null,
   resources: [],
+  uploadBuffer: null,
+  uploadView32: null,
+  readbackPixel: null,
   glInfo: {
     vendor: 'unknown',
     renderer: 'unknown',
@@ -161,6 +168,9 @@ function resetRunState() {
   state.locTexture = null;
   state.renderId = null;
   state.glInfo = { vendor: 'unknown', renderer: 'unknown' };
+  state.uploadBuffer = null;
+  state.uploadView32 = null;
+  state.readbackPixel = null;
   clearTimers();
 }
 
@@ -223,10 +233,15 @@ function runAllocationStep() {
     return;
   }
 
-  const { ok, errorCode } = allocateChunk(state.gl);
+  const { ok, errorCode, errorMessage } = allocateChunk(state.gl);
   state.stepCount += 1;
 
   if (!ok) {
+    if (errorMessage) {
+      finishRun('error', false, null, errorMessage);
+      return;
+    }
+
     state.glErrorStreak += 1;
 
     if (errorCode === state.gl.OUT_OF_MEMORY) {
@@ -252,7 +267,7 @@ function allocateChunk(gl) {
   if (!texture) {
     return { ok: false, errorCode: -1 };
   }
-  const chunkColor = nextChunkColor(state.stepCount + 1);
+  const chunkIndex = state.resources.length + 1;
   if (!state.workFramebuffer) {
     try {
       gl.deleteTexture(texture);
@@ -271,13 +286,13 @@ function allocateChunk(gl) {
   gl.texImage2D(
     gl.TEXTURE_2D,
     0,
-    gl.RGBA,
+    gl.RGBA8,
     CHUNK_WIDTH,
     CHUNK_HEIGHT,
     0,
     gl.RGBA,
     gl.UNSIGNED_BYTE,
-    null
+    prepareChunkUploadData(chunkIndex)
   );
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, state.workFramebuffer);
@@ -294,10 +309,25 @@ function allocateChunk(gl) {
     return { ok: false, errorCode: framebufferStatus };
   }
 
-  // Force real writes into each chunk to reduce lazy/deferred allocation behavior.
-  gl.viewport(0, 0, CHUNK_WIDTH, CHUNK_HEIGHT);
-  gl.clearColor(chunkColor[0], chunkColor[1], chunkColor[2], chunkColor[3]);
-  gl.clear(gl.COLOR_BUFFER_BIT);
+  const shouldProbe = chunkIndex % TEXTURE_PROBE_EVERY_STEPS === 0;
+  if (shouldProbe) {
+    const expected = [
+      state.uploadBuffer?.[0] ?? 0,
+      state.uploadBuffer?.[1] ?? 0,
+      state.uploadBuffer?.[2] ?? 0,
+      255,
+    ];
+    const probeOk = probeTexturePixel(gl, texture, expected);
+    if (!probeOk) {
+      try {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteTexture(texture);
+      } catch {
+        // no-op
+      }
+      return { ok: false, errorCode: -2, errorMessage: 'Texture probe mismatch after upload' };
+    }
+  }
   gl.finish();
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -313,8 +343,57 @@ function allocateChunk(gl) {
     return { ok: false, errorCode: err };
   }
 
-  state.resources.push({ texture, color: chunkColor });
+  state.resources.push({ texture });
   return { ok: true, errorCode: gl.NO_ERROR };
+}
+
+function prepareChunkUploadData(chunkIndex) {
+  if (!state.uploadBuffer || !state.uploadView32) {
+    state.uploadBuffer = new Uint8Array(CHUNK_BYTES);
+    state.uploadView32 = new Uint32Array(state.uploadBuffer.buffer);
+
+    let s = 0x12345678;
+    for (let i = 0; i < state.uploadView32.length; i += 1) {
+      s = nextLcg(s);
+      state.uploadView32[i] = (s & 0x00ffffff) | 0xff000000;
+    }
+  }
+
+  // Touch each 4KB page with chunk-specific values to avoid cross-resource dedupe tricks.
+  const wordsPerPage = Math.max(1, PAGE_SIZE_BYTES / 4);
+  let seed = (chunkIndex ^ 0x9e3779b9) >>> 0;
+  for (let i = 0; i < state.uploadView32.length; i += wordsPerPage) {
+    seed = nextLcg(seed);
+    state.uploadView32[i] = (seed & 0x00ffffff) | 0xff000000;
+  }
+
+  return state.uploadBuffer;
+}
+
+function probeTexturePixel(gl, texture, expected) {
+  if (!state.workFramebuffer) {
+    return false;
+  }
+  if (!state.readbackPixel) {
+    state.readbackPixel = new Uint8Array(4);
+  }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state.workFramebuffer);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, state.readbackPixel);
+  const err = gl.getError();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  if (err !== gl.NO_ERROR) {
+    return false;
+  }
+
+  return (
+    state.readbackPixel[0] === expected[0] &&
+    state.readbackPixel[1] === expected[1] &&
+    state.readbackPixel[2] === expected[2] &&
+    state.readbackPixel[3] === expected[3]
+  );
 }
 
 function onContextLost(event) {
@@ -822,10 +901,12 @@ function renderScene(gl) {
     const resource = state.resources[i];
     const col = i % cols;
     const row = Math.floor(i / cols);
-    const x = gap + col * (tile + gap);
-    const y = gap + row * (tile + gap);
+    let x = gap + col * (tile + gap);
+    let y = gap + row * (tile + gap);
     if (y > height) {
-      break;
+      // Keep sampling all textures even after the grid overflows.
+      x = gap;
+      y = gap;
     }
 
     gl.activeTexture(gl.TEXTURE0);
@@ -838,42 +919,8 @@ function renderScene(gl) {
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
-function nextChunkColor(step) {
-  const hue = (step * 23) % 360;
-  return hslToRgb01(hue / 360, 0.78, 0.55);
-}
-
-function hslToRgb01(h, s, l) {
-  if (s === 0) {
-    return [l, l, l, 1];
-  }
-
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  const r = hueToRgb(p, q, h + 1 / 3);
-  const g = hueToRgb(p, q, h);
-  const b = hueToRgb(p, q, h - 1 / 3);
-  return [r, g, b, 1];
-}
-
-function hueToRgb(p, q, t) {
-  let x = t;
-  if (x < 0) {
-    x += 1;
-  }
-  if (x > 1) {
-    x -= 1;
-  }
-  if (x < 1 / 6) {
-    return p + (q - p) * 6 * x;
-  }
-  if (x < 1 / 2) {
-    return q;
-  }
-  if (x < 2 / 3) {
-    return p + (q - p) * (2 / 3 - x) * 6;
-  }
-  return p;
+function nextLcg(value) {
+  return (Math.imul(value, LCG_A) + LCG_C) >>> 0;
 }
 
 function onBeforeUnload() {
